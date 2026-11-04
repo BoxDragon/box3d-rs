@@ -785,19 +785,25 @@ impl MotorJointId {
 // Rope joint
 
 typed_joint!(
-    /// Rope along a path of points on two bodies: it slides through the inner
-    /// points (sheaves, pulleys, lashing edges), held by each one's friction
-    /// (capstan), and never pushes. Without friction every segment pulls with
-    /// one tension.
+    /// Rope along a path of points on two to four bodies: it slides through
+    /// the inner points (sheaves, pulleys, lashing edges), held by each one's
+    /// friction (capstan), and never pushes. Without friction every segment
+    /// pulls with one tension. Its bodies form one island: they sleep, wake
+    /// and are destroyed with the rope as one (destroying any of them
+    /// destroys the rope).
     RopeJointId,
     sys::b3JointType_b3_ropeJoint
 );
 
 joint_def!(
-    /// Rope joint definition: [`RopeJointDef::path`] sets the points, each on
-    /// body A or B (body-local, from the body's origin). C defaults: length 1,
-    /// inextensible (stiffness 0), damping ratio 1, no bending. The base frames are set
-    /// from the path.
+    /// Rope joint definition: [`RopeJointDef::bodies`] (or
+    /// [`RopeJointDef::on_bodies`] for more than two) names the bodies,
+    /// [`RopeJointDef::path`] or [`RopeJointDef::path_on`] sets the points,
+    /// each body-local (from the body's origin) on one of them. C defaults:
+    /// length 1, inextensible (stiffness 0), damping ratio 1, no bending.
+    /// The base frames are set from the path. The created rope may hold its
+    /// bodies in another order (see [`RopeJointId::bodies`]); with more than
+    /// two bodies, all of them collide with each other.
     RopeJointDef,
     sys::b3RopeJointDef,
     b3DefaultRopeJointDef
@@ -805,18 +811,46 @@ joint_def!(
 
 /// Most points a rope's path holds, ends included.
 pub const MAX_ROPE_POINTS: usize = sys::B3_MAX_ROPE_POINTS as usize;
+/// Most bodies a rope's points lie on.
+pub const MAX_ROPE_BODIES: usize = sys::B3_MAX_ROPE_BODIES as usize;
 
 impl RopeJointDef {
+    /// The rope's bodies, slot by slot (2 to [`MAX_ROPE_BODIES`], all
+    /// different): slot 0 is body A, 1 body B. Panics on another count.
+    #[track_caller]
+    pub fn on_bodies(mut self, bodies: &[BodyId]) -> Self {
+        assert!((2..=MAX_ROPE_BODIES).contains(&bodies.len()), "a rope has 2 to {MAX_ROPE_BODIES} bodies");
+        self.0.base.bodyIdA = bodies[0].0;
+        self.0.base.bodyIdB = bodies[1].0;
+        for k in 0..2 {
+            self.0.moreBodyIds[k] = bodies.get(k + 2).map_or(BodyId::NULL.0, |b| b.0);
+        }
+        self
+    }
+
     /// The path, end to end: each point body-local, `true` when on body B.
     /// Panics with fewer than 2 or more than [`MAX_ROPE_POINTS`] points.
     #[track_caller]
-    pub fn path(mut self, points: &[(Vec3, bool)]) -> Self {
+    pub fn path(self, points: &[(Vec3, bool)]) -> Self {
+        assert!(points.len() <= MAX_ROPE_POINTS, "a rope path has 2 to {MAX_ROPE_POINTS} points");
+        let mut slots = [(Vec3::ZERO, 0u8); MAX_ROPE_POINTS];
+        for (slot, &(p, on_b)) in slots.iter_mut().zip(points) {
+            *slot = (p, on_b as u8);
+        }
+        self.path_on(&slots[..points.len()])
+    }
+
+    /// The path, end to end: each point body-local, on the body in the given
+    /// slot of [`Self::on_bodies`] (0: A, 1: B, 2, 3). Panics with fewer than
+    /// 2 or more than [`MAX_ROPE_POINTS`] points.
+    #[track_caller]
+    pub fn path_on(mut self, points: &[(Vec3, u8)]) -> Self {
         assert!((2..=MAX_ROPE_POINTS).contains(&points.len()), "a rope path has 2 to {MAX_ROPE_POINTS} points");
         self.0.pointCount = points.len() as i32;
-        self.0.bodyBMask = 0;
-        for (i, &(p, on_b)) in points.iter().enumerate() {
+        self.0.pointBodies = [0; MAX_ROPE_POINTS];
+        for (i, &(p, slot)) in points.iter().enumerate() {
             self.0.localPoints[i] = v3(p);
-            self.0.bodyBMask |= (on_b as u32) << i;
+            self.0.pointBodies[i] = slot;
         }
         self
     }
@@ -848,16 +882,55 @@ impl RopeJointDef {
 }
 
 impl World {
+    /// Panics on a missing or repeated body, a point on a slot without a
+    /// body, or a point count out of range.
     #[track_caller]
     pub fn create_rope_joint(&mut self, def: &RopeJointDef) -> RopeJointId {
         let d = def.validated(self);
         assert!((2..=MAX_ROPE_POINTS as i32).contains(&d.pointCount), "a rope path has 2 to {MAX_ROPE_POINTS} points");
-        // SAFETY: bodies validated and owned by this world; point count in range.
+        let slots = [d.base.bodyIdA, d.base.bodyIdB, d.moreBodyIds[0], d.moreBodyIds[1]].map(BodyId);
+        for (k, &body) in slots.iter().enumerate().skip(2) {
+            if !body.is_null() {
+                self.body(body);
+                assert!(!slots[..k].contains(&body), "rope bodies must differ");
+            }
+        }
+        for &slot in &d.pointBodies[..d.pointCount as usize] {
+            assert!(
+                (slot as usize) < MAX_ROPE_BODIES && !slots[slot as usize].is_null(),
+                "a rope point is on body slot {slot}, which holds no body"
+            );
+        }
+        // SAFETY: bodies validated, different and owned by this world; every
+        // point on one of them; point count in range.
         RopeJointId(JointId(unsafe { sys::b3CreateRopeJoint(self.id, &d) }))
     }
 }
 
 impl RopeJointId {
+    /// The rope's bodies in its own order (`None` past the last). The rope may
+    /// order them unlike its def: with bodies A and B both non-dynamic, the
+    /// first dynamic one moves to slot 0. [`Self::point_bodies`] indexes this.
+    #[track_caller]
+    pub fn bodies(self, world: &World) -> [Option<BodyId>; MAX_ROPE_BODIES] {
+        let j = self.raw(world);
+        let mut raw = [BodyId::NULL.0; MAX_ROPE_BODIES];
+        // SAFETY: validated id of the right type; `raw` holds MAX_ROPE_BODIES.
+        let n = unsafe { sys::b3RopeJoint_GetBodies(j, raw.as_mut_ptr(), MAX_ROPE_BODIES as i32) };
+        std::array::from_fn(|k| (k < n.max(0) as usize).then_some(BodyId(raw[k])))
+    }
+
+    /// Each path point's body: its slot in [`Self::bodies`] (0 past the last
+    /// point).
+    #[track_caller]
+    pub fn point_bodies(self, world: &World) -> [u8; MAX_ROPE_POINTS] {
+        let j = self.raw(world);
+        let mut raw = [0i32; MAX_ROPE_POINTS];
+        // SAFETY: validated id of the right type; `raw` holds MAX_ROPE_POINTS.
+        unsafe { sys::b3RopeJoint_GetPointBodies(j, raw.as_mut_ptr(), MAX_ROPE_POINTS as i32) };
+        raw.map(|slot| slot as u8)
+    }
+
     getter!(/// Most the path may measure.
         length, b3RopeJoint_GetLength, f32);
     setter!(/// Winch or ratchet: set the length (clamped to >= 0.005 m).
@@ -890,7 +963,7 @@ impl RopeJointId {
     /// Each segment's rest directions `[start, end]`: its direction when the
     /// rope was created, local to the body holding its start point and to
     /// the one holding its end point; bending turns the segment back toward
-    /// them (only a segment leaving one body for the other bends). Segment
+    /// them (only a segment between two bodies bends). Segment
     /// `i` runs from point `i` to `i + 1`; zeros past the last.
     #[track_caller]
     pub fn rest_directions(self, world: &World) -> [[Vec3; 2]; MAX_ROPE_POINTS] {

@@ -227,3 +227,141 @@ fn state_hash_covers_more_than_poses_and_velocities() {
     a.set_body_awake(bodies[0], false);
     assert_ne!(a.state_hash(), b.state_hash(), "sleep state");
 }
+
+/// A fixed beam and a 4-body rope over it: two 50 kg blocks in its bights, a
+/// 25 kg end load, gripping sheaves; kicked so it runs and swings.
+fn rope_rig(w: &mut World) -> (RopeJointId, Vec<BodyId>) {
+    let beam = w.create_body(&BodyDef::fixed(Pos::new(0.0, 10.0, 0.0)));
+    let mut loads = Vec::new();
+    for (x, mass) in [(0.0, 50.0), (2.0, 50.0), (4.0, 25.0)] {
+        let b = w.create_body(&BodyDef::dynamic(Pos::new(x, 8.0, 0.0)));
+        w.create_box_shape(b, &ShapeDef::default().density(mass / 0.064), Vec3::splat(0.2));
+        loads.push(b);
+    }
+    let path = [
+        (Vec3::new(-0.2, 0.0, 0.0), 0),
+        (Vec3::new(-0.2, 0.2, 0.0), 1),
+        (Vec3::new(0.2, 0.2, 0.0), 1),
+        (Vec3::new(0.2, 0.0, 0.0), 0),
+        (Vec3::new(1.8, 0.0, 0.0), 0),
+        (Vec3::new(-0.2, 0.2, 0.0), 2),
+        (Vec3::new(0.2, 0.2, 0.0), 2),
+        (Vec3::new(2.2, 0.0, 0.0), 0),
+        (Vec3::new(4.0, 0.0, 0.0), 0),
+        (Vec3::new(0.0, 0.2, 0.0), 3),
+    ];
+    let mut def = RopeJointDef::default()
+        .on_bodies(&[beam, loads[0], loads[1], loads[2]])
+        .path_on(&path)
+        .bend_stiffness(5.0)
+        .bend_damping(1.0);
+    for i in 1..path.len() - 1 {
+        def = def.friction(i, 0.1);
+    }
+    let rope = w.create_rope_joint(&def.length(100.0));
+    let laid = rope.current_length(w);
+    rope.set_length(w, laid);
+    w.set_body_linear_velocity(loads[2], Vec3::new(0.5, -1.0, 0.7));
+    w.set_body_angular_velocity(loads[0], Vec3::new(0.0, 0.0, 2.0));
+    (rope, loads)
+}
+
+/// The rope's state bits: tensions, slip energies and rest directions.
+fn rope_bits(w: &World, rope: RopeJointId) -> Vec<u32> {
+    let mut bits: Vec<u32> =
+        rope.segment_tensions(w).iter().chain(&rope.slip_energies(w)).map(|v| v.to_bits()).collect();
+    for [a, b] in rope.rest_directions(w) {
+        bits.extend([a.x, a.y, a.z, b.x, b.y, b.z].map(f32::to_bits));
+    }
+    bits
+}
+
+#[test]
+fn a_four_body_rope_restores_and_resteps_bit_identically() {
+    let (mut w, mut bodies) = pile();
+    let (rope, loads) = rope_rig(&mut w);
+    bodies.extend(&loads);
+    w.enable_delta(32).unwrap();
+    let mut hashes = vec![w.state_hash()];
+    let mut poses = vec![(snapshot(&w, &bodies), rope_bits(&w, rope))];
+    for t in 1..=40 {
+        if t == 12 {
+            let shorter = rope.length(&w) - 0.3;
+            rope.set_length(&mut w, shorter);
+        }
+        w.step(DT, SUBSTEPS);
+        assert_eq!(w.capture_delta(), Ok(t));
+        hashes.push(w.state_hash());
+        poses.push((snapshot(&w, &bodies), rope_bits(&w, rope)));
+    }
+    assert_ne!(hashes[40], hashes[30], "the rig is moving");
+    for &(t, again) in &[(10, 30), (25, 15), (8, 4)] {
+        w.restore_delta(t).unwrap();
+        assert_eq!(w.state_hash(), hashes[t as usize], "hash after restore to {t}");
+        assert_eq!((snapshot(&w, &bodies), rope_bits(&w, rope)), poses[t as usize], "state after restore to {t}");
+        for k in 1..=again {
+            let tick = t + k;
+            if tick == 12 {
+                let shorter = rope.length(&w) - 0.3;
+                rope.set_length(&mut w, shorter);
+            }
+            w.step(DT, SUBSTEPS);
+            assert_eq!(w.capture_delta(), Ok(tick));
+            assert_eq!(w.state_hash(), hashes[tick as usize], "hash at re-stepped {tick}");
+            assert_eq!(
+                (snapshot(&w, &bodies), rope_bits(&w, rope)),
+                poses[tick as usize],
+                "state at re-stepped {tick}"
+            );
+        }
+    }
+
+    // Destroyed and restored: the rope and its links come back.
+    w.step(DT, SUBSTEPS);
+    assert_eq!(w.capture_delta(), Ok(13));
+    w.destroy_body(loads[1]);
+    assert!(!w.is_joint_valid(rope.joint()));
+    w.step(DT, SUBSTEPS);
+    w.capture_delta().unwrap();
+    w.restore_delta(13).unwrap();
+    assert!(w.is_joint_valid(rope.joint()));
+    assert_eq!(w.state_hash(), hashes[13]);
+    w.step(DT, SUBSTEPS);
+    assert_eq!(w.state_hash(), hashes[14], "the restored rope steps as before");
+    assert_eq!(rope.bodies(&w), [Some(w.joint_bodies(rope).0), Some(loads[0]), Some(loads[1]), Some(loads[2])]);
+    for &b in &loads {
+        assert_eq!(w.body_joint_count(b), 1);
+    }
+}
+
+#[test]
+fn a_four_body_rope_replays_from_a_recording() {
+    // One rope already there (the seed snapshot carries it), one made while
+    // recording (the op stream carries it), then a body of the first destroyed.
+    let (mut w, _) = pile();
+    let (_, first) = rope_rig(&mut w);
+    for _ in 0..10 {
+        w.step(DT, SUBSTEPS);
+    }
+    // SAFETY: the recording outlives the session and is destroyed once.
+    let rec = unsafe { sys::b3CreateRecording(0) };
+    unsafe { sys::b3World_StartRecording(w.raw(), rec) };
+    for t in 0..60 {
+        if t == 5 {
+            rope_rig(&mut w);
+        }
+        if t == 30 {
+            w.destroy_body(first[1]);
+        }
+        w.step(DT, SUBSTEPS);
+    }
+    unsafe { sys::b3World_StopRecording(w.raw()) };
+    let ok = unsafe {
+        let data = sys::b3Recording_GetData(rec);
+        let size = sys::b3Recording_GetSize(rec);
+        assert!(size > 0);
+        sys::b3ValidateReplay(data.cast(), size, 1)
+    };
+    unsafe { sys::b3DestroyRecording(rec) };
+    assert!(ok, "the replay reproduces the recorded state hashes");
+}

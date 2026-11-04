@@ -107,9 +107,9 @@ pub use height_field::{HEIGHT_FIELD_HOLE, HeightField, HeightFieldDef};
 pub use hull::Hull;
 pub use id::{BodyId, JointId, ShapeId, WorldId};
 pub use joint::{
-    DistanceJointDef, DistanceJointId, FilterJointDef, JointType, MotorJointDef, MotorJointId, PrismaticJointDef, PrismaticJointId,
-    RevoluteJointDef, RevoluteJointId, RopeJointDef, RopeJointId, MAX_ROPE_POINTS, SphericalJointDef, SphericalJointId, WeldJointDef, WeldJointId, WheelJointDef,
-    WheelJointId,
+    DistanceJointDef, DistanceJointId, FilterJointDef, JointType, MAX_ROPE_BODIES, MAX_ROPE_POINTS, MotorJointDef,
+    MotorJointId, PrismaticJointDef, PrismaticJointId, RevoluteJointDef, RevoluteJointId, RopeJointDef, RopeJointId,
+    SphericalJointDef, SphericalJointId, WeldJointDef, WeldJointId, WheelJointDef, WheelJointId,
 };
 pub use math::{Pos, Transform};
 pub use mesh::{Mesh, MeshDef};

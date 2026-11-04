@@ -166,7 +166,8 @@ pub const B3_CHILD_POWER: u32 = 20;
 pub const B3_MAX_SHAPES: u32 = 4194304;
 pub const B3_MAX_CHILD_SHAPES: u32 = 1048576;
 pub const B3_MAX_MESH_CONTACT_TRIANGLES: u32 = 256;
-pub const B3_MAX_ROPE_POINTS: u32 = 8;
+pub const B3_MAX_ROPE_POINTS: u32 = 16;
+pub const B3_MAX_ROPE_BODIES: u32 = 4;
 pub const B3_DYNAMIC_TREE_VERSION: u64 = 2120997694728572561;
 pub const B3_HULL_VERSION: u64 = 5353818467820062812;
 pub const B3_MESH_VERSION: i64 = -6148651537399239945;
@@ -1131,6 +1132,8 @@ pub const b3JointType_b3_sphericalJoint: b3JointType = 6;
 pub const b3JointType_b3_weldJoint: b3JointType = 7;
 pub const b3JointType_b3_wheelJoint: b3JointType = 8;
 pub const b3JointType_b3_ropeJoint: b3JointType = 9;
+#[doc = " Internal: ties a rope joint's third and fourth bodies to its first, so islands, sleep and\n wake treat them as one. Never returned: b3Body_GetJoints reports the rope instead."]
+pub const b3JointType_b3_ropeLinkJoint: b3JointType = 10;
 #[doc = " Joint type enumeration. This is useful because all joint types use b3JointId and sometimes you\n want to get the type of a joint.\n @ingroup joint"]
 pub type b3JointType = ::core::ffi::c_uint;
 #[doc = " Base joint definition used by all joint types. The local frames are measured from the\n body's origin rather than the center of mass because:\n 1. You might not know where the center of mass will be.\n 2. If you add/remove shapes from a body and recompute the mass, the joints will be broken.\n @ingroup joint"]
@@ -1718,18 +1721,20 @@ impl Default for b3WheelJointDef {
         }
     }
 }
-#[doc = " Rope joint definition. A rope runs along a path of points, each fixed on body A or\n body B: end, then any points it passes through (sheaves, pulleys, the edges of a\n lashed crate), then the other end. It slides through the inner points, and it only\n pulls: the constraint keeps the path's total length at most `length`. Without friction\n every segment carries the same tension. With friction at an inner point the rope grips\n it (capstan friction): it holds there until one side pulls more than e^(friction * wrap)\n times the other, wrap being the angle the path turns through at the point, and slips\n past that, losing energy as it goes. Bending stiffness and damping resist a segment\n turning on the body at either end of it (a hook swinging under its sheave). A static\n body stands in for the world. The base frames are unused (the points carry the\n attachments).\n @ingroup rope_joint"]
+#[doc = " Rope joint definition. A rope runs along a path of points, each fixed on one of up to\n B3_MAX_ROPE_BODIES bodies: end, then any points it passes through (sheaves, pulleys, the\n edges of a lashed crate, a bollard it is turned round, a cask's chimes), then the other end.\n It slides through the inner points, and it only pulls: the constraint keeps the path's total\n length at most `length`. Without friction every segment carries the same tension. With\n friction at an inner point the rope grips it (capstan friction): it holds there until one\n side pulls more than e^(friction * wrap) times the other, wrap being the angle the path turns\n through at the point, and slips past that, losing energy as it goes. Bending stiffness and\n damping resist a segment turning on the body at either end of it (a hook swinging under its\n sheave). A static body stands in for the world. The base frames are unused (the points carry\n the attachments).\n\n Bodies: base.bodyIdA and base.bodyIdB are bodies 0 and 1, moreBodyIds[0] and [1] bodies 2 and\n 3 (b3_nullBodyId: none). The rope is one joint over all of them: their islands merge, they\n sleep and wake together, and b3Body_GetJoints reports the rope from each. When bodies 0 and 1\n are both non-dynamic, the first dynamic body among 2 and 3 trades places with body 0 (so the\n rope joint itself is solved): b3Joint_GetBodyA/B and b3RopeJoint_GetBodies then name the\n bodies in that order. Changing one of its bodies' type: create the rope again. A rope with\n more than two bodies lets them all collide with each other, whatever base.collideConnected\n says for bodies 0 and 1.\n @ingroup rope_joint"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct b3RopeJointDef {
-    #[doc = " Base joint definition"]
+    #[doc = " Base joint definition: bodies 0 and 1"]
     pub base: b3JointDef,
+    #[doc = " Bodies 2 and 3, b3_nullBodyId when unused."]
+    pub moreBodyIds: [b3BodyId; 2usize],
     #[doc = " Points along the path, local to their body's origin."]
-    pub localPoints: [b3Vec3; 8usize],
+    pub localPoints: [b3Vec3; 16usize],
+    #[doc = " The body each point is on: 0 and 1 base.bodyIdA and base.bodyIdB, 2 and 3 moreBodyIds."]
+    pub pointBodies: [u8; 16usize],
     #[doc = " Number of points used, 2 to B3_MAX_ROPE_POINTS."]
     pub pointCount: ::core::ffi::c_int,
-    #[doc = " Bit i set: point i is on body B, else on body A."]
-    pub bodyBMask: u32,
     #[doc = " Rope length: the most the path may measure. Clamped to a stable minimum value."]
     pub length: f32,
     #[doc = " Axial stiffness EA (newtons per unit strain): stretching the rope by x pulls with\n EA x / length, so longer ropes are stretchier. Zero makes the rope inextensible."]
@@ -1737,7 +1742,7 @@ pub struct b3RopeJointDef {
     #[doc = " Damping ratio of the stretch, non-dimensional. Applies when stiffness is non-zero."]
     pub dampingRatio: f32,
     #[doc = " Friction coefficient between the rope and each point it passes through (zero:\n free; about 0.25 for rope on iron, 0.4 on wood or rope). The ends' are unused."]
-    pub friction: [f32; 8usize],
+    pub friction: [f32; 16usize],
     #[doc = " Bending stiffness EI (newton square meters): a segment turned by an angle on the\n body at one of its ends, away from the direction it had there when the joint was\n created, is bent back with a moment EI angle / segment length. Zero: the rope\n hangs freely."]
     pub bendStiffness: f32,
     #[doc = " Bending damping (newton square meter seconds), the rope's internal friction: a\n segment turning on the body at one of its ends at an angular rate w is held back\n with a moment bendDamping w / segment length. It takes the energy out of a load\n swinging on the rope."]
@@ -1745,28 +1750,30 @@ pub struct b3RopeJointDef {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of b3RopeJointDef"][::core::mem::size_of::<b3RopeJointDef>() - 272usize];
+    ["Size of b3RopeJointDef"][::core::mem::size_of::<b3RopeJointDef>() - 424usize];
     ["Alignment of b3RopeJointDef"][::core::mem::align_of::<b3RopeJointDef>() - 8usize];
     ["Offset of field: b3RopeJointDef::base"]
         [::core::mem::offset_of!(b3RopeJointDef, base) - 0usize];
+    ["Offset of field: b3RopeJointDef::moreBodyIds"]
+        [::core::mem::offset_of!(b3RopeJointDef, moreBodyIds) - 112usize];
     ["Offset of field: b3RopeJointDef::localPoints"]
-        [::core::mem::offset_of!(b3RopeJointDef, localPoints) - 112usize];
+        [::core::mem::offset_of!(b3RopeJointDef, localPoints) - 128usize];
+    ["Offset of field: b3RopeJointDef::pointBodies"]
+        [::core::mem::offset_of!(b3RopeJointDef, pointBodies) - 320usize];
     ["Offset of field: b3RopeJointDef::pointCount"]
-        [::core::mem::offset_of!(b3RopeJointDef, pointCount) - 208usize];
-    ["Offset of field: b3RopeJointDef::bodyBMask"]
-        [::core::mem::offset_of!(b3RopeJointDef, bodyBMask) - 212usize];
+        [::core::mem::offset_of!(b3RopeJointDef, pointCount) - 336usize];
     ["Offset of field: b3RopeJointDef::length"]
-        [::core::mem::offset_of!(b3RopeJointDef, length) - 216usize];
+        [::core::mem::offset_of!(b3RopeJointDef, length) - 340usize];
     ["Offset of field: b3RopeJointDef::stiffness"]
-        [::core::mem::offset_of!(b3RopeJointDef, stiffness) - 220usize];
+        [::core::mem::offset_of!(b3RopeJointDef, stiffness) - 344usize];
     ["Offset of field: b3RopeJointDef::dampingRatio"]
-        [::core::mem::offset_of!(b3RopeJointDef, dampingRatio) - 224usize];
+        [::core::mem::offset_of!(b3RopeJointDef, dampingRatio) - 348usize];
     ["Offset of field: b3RopeJointDef::friction"]
-        [::core::mem::offset_of!(b3RopeJointDef, friction) - 228usize];
+        [::core::mem::offset_of!(b3RopeJointDef, friction) - 352usize];
     ["Offset of field: b3RopeJointDef::bendStiffness"]
-        [::core::mem::offset_of!(b3RopeJointDef, bendStiffness) - 260usize];
+        [::core::mem::offset_of!(b3RopeJointDef, bendStiffness) - 416usize];
     ["Offset of field: b3RopeJointDef::bendDamping"]
-        [::core::mem::offset_of!(b3RopeJointDef, bendDamping) - 264usize];
+        [::core::mem::offset_of!(b3RopeJointDef, bendDamping) - 420usize];
 };
 impl Default for b3RopeJointDef {
     fn default() -> Self {
@@ -7001,6 +7008,18 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
     #[doc = " The number of points of the path."]
     pub fn b3RopeJoint_GetPointCount(jointId: b3JointId) -> ::core::ffi::c_int;
+    #[doc = " The bodies the rope ties, at most capacity, in the rope's order (which may differ from its\n def's: see b3RopeJointDef). @returns the number of bodies stored"]
+    pub fn b3RopeJoint_GetBodies(
+        jointId: b3JointId,
+        bodies: *mut b3BodyId,
+        capacity: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    #[doc = " Each point's body, as an index into b3RopeJoint_GetBodies, at most capacity.\n @returns the number of points stored"]
+    pub fn b3RopeJoint_GetPointBodies(
+        jointId: b3JointId,
+        bodies: *mut ::core::ffi::c_int,
+        capacity: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
     #[doc = " The path's points in world space, at most `capacity`. Returns the number written."]
     pub fn b3RopeJoint_GetWorldPoints(
         jointId: b3JointId,
