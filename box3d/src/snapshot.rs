@@ -30,6 +30,7 @@ use crate::query::{QueryFilter, RayHit, ShapeProxy};
 use crate::shape::ShapeType;
 use crate::world::Resource;
 use crate::{BodyType, HeightField, MassData, Mesh, Pos, Quat, Vec3, World, sys};
+use glam::Vec3A;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -205,9 +206,12 @@ pub struct SnapshotBuilder {
     hulls: HashMap<usize, HullEntry>,
     resources: Arc<ResourceTable>,
     retired: Vec<(u64, Retired)>,
-    /// Build scratch.
-    centers: Vec<Vec3>,
-    tasks: Vec<(u32, u32, u32)>,
+    /// Build scratch: each item's box (lo, hi), partitioned along with the items, so the
+    /// build reads them in order instead of through the shape rows.
+    boxes: Vec<[Vec3A; 2]>,
+    /// Each item's bin at the current split.
+    bins: Vec<u8>,
+    tasks: Vec<Task>,
     missing: Vec<u32>,
 }
 
@@ -234,7 +238,8 @@ impl SnapshotBuilder {
             hulls: HashMap::new(),
             resources: Arc::default(),
             retired: Vec::new(),
-            centers: Vec::new(),
+            boxes: Vec::new(),
+            bins: Vec::new(),
             tasks: Vec::new(),
             missing: Vec::new(),
         }
@@ -420,54 +425,68 @@ impl SnapshotBuilder {
     fn build_tree(&mut self, b: &mut Buffers) {
         b.items.clear();
         b.nodes.clear();
-        self.centers.clear();
+        self.boxes.clear();
+        let (mut lo, mut hi) = (Vec3A::INFINITY, Vec3A::NEG_INFINITY);
+        let (mut clo, mut chi) = (lo, hi);
         for (slot, row) in b.shapes.iter().enumerate() {
             if row.flags & SHAPE_LIVE != 0 {
                 b.items.push(slot as u32);
+                let a = &row.fatAABB;
+                let (l, h) = (Vec3A::from(from_v3(a.lowerBound)), Vec3A::from(from_v3(a.upperBound)));
+                self.boxes.push([l, h]);
+                lo = lo.min(l);
+                hi = hi.max(h);
+                clo = clo.min(l + h);
+                chi = chi.max(l + h);
             }
         }
         if b.items.is_empty() {
             return;
         }
-        // Centers by item position; partitioned along with the items.
-        self.centers.extend(b.items.iter().map(|&s| {
-            let a = &b.shapes[s as usize].fatAABB;
-            0.5 * (from_v3(a.lowerBound) + from_v3(a.upperBound))
-        }));
-        b.nodes.push(Node::default());
+        self.bins.clear();
+        self.bins.resize(b.items.len(), 0);
+        b.nodes.push(Node { lo: lo.into(), hi: hi.into(), count: 0, index: 0 });
         self.tasks.clear();
-        self.tasks.push((0, 0, b.items.len() as u32));
-        while let Some((node, start, end)) = self.tasks.pop() {
-            let (s, e) = (start as usize, end as usize);
-            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            let (mut clo, mut chi) = (lo, hi);
-            for i in s..e {
-                let a = &b.shapes[b.items[i] as usize].fatAABB;
-                lo = lo.min(from_v3(a.lowerBound));
-                hi = hi.max(from_v3(a.upperBound));
-                clo = clo.min(self.centers[i]);
-                chi = chi.max(self.centers[i]);
-            }
-            let n = &mut b.nodes[node as usize];
-            n.lo = lo;
-            n.hi = hi;
+        self.tasks.push(Task { node: 0, start: 0, end: b.items.len() as u32, clo, chi });
+        // Each split hands its children their boxes and center bounds (from its bins), so a
+        // node reads its items twice: binning, partition.
+        while let Some(t) = self.tasks.pop() {
+            let (s, e) = (t.start as usize, t.end as usize);
             if e - s <= LEAF_SIZE {
-                n.count = end - start;
-                n.index = start;
+                let n = &mut b.nodes[t.node as usize];
+                n.count = t.end - t.start;
+                n.index = t.start;
                 continue;
             }
-            let split = binned_split(&b.shapes, &mut b.items[s..e], &mut self.centers[s..e], clo, chi);
-            let mid = start + split as u32;
+            let split = binned_split(&mut b.items[s..e], &mut self.boxes[s..e], &mut self.bins[s..e], t.clo, t.chi);
+            let mid = t.start + split.count as u32;
             let first = b.nodes.len() as u32;
-            let n = &mut b.nodes[node as usize];
+            let n = &mut b.nodes[t.node as usize];
             n.count = 0;
             n.index = first;
-            b.nodes.push(Node::default());
-            b.nodes.push(Node::default());
-            self.tasks.push((first, start, mid));
-            self.tasks.push((first + 1, mid, end));
+            for (k, (start, end)) in [(t.start, mid), (mid, t.end)].into_iter().enumerate() {
+                let [lo, hi, clo, chi] = split.sides[k];
+                b.nodes.push(Node { lo: lo.into(), hi: hi.into(), count: 0, index: 0 });
+                self.tasks.push(Task { node: first + k as u32, start, end, clo, chi });
+            }
         }
     }
+}
+
+/// A node to split: its items `start..end`, their doubled centers' bounds `clo..chi`.
+struct Task {
+    node: u32,
+    start: u32,
+    end: u32,
+    clo: Vec3A,
+    chi: Vec3A,
+}
+
+/// [`binned_split`]'s answer: the left count, and per side its box and doubled
+/// centers' bounds (`[lo, hi, clo, chi]`).
+struct Split {
+    count: usize,
+    sides: [[Vec3A; 4]; 2],
 }
 
 impl Drop for SnapshotBuilder {
@@ -515,10 +534,10 @@ fn geometry_source(row: &b3xShapeRow) -> (usize, usize) {
     }
 }
 
-/// Partition `items` (and their `centers`) by the cheapest of the binned SAH
-/// splits along the centers' longest axis; returns the left count, in
-/// `1 .. items.len()`.
-fn binned_split(shapes: &[b3xShapeRow], items: &mut [u32], centers: &mut [Vec3], clo: Vec3, chi: Vec3) -> usize {
+/// Partition `items` (and their `boxes`) by the cheapest of the binned SAH
+/// splits along the longest axis of the doubled centers' bounds `clo..chi`.
+/// Without a usable plane (all centers in one bin) the range splits in half.
+fn binned_split(items: &mut [u32], boxes: &mut [[Vec3A; 2]], bins: &mut [u8], clo: Vec3A, chi: Vec3A) -> Split {
     let n = items.len();
     let extent = chi - clo;
     let axis = if extent.x >= extent.y && extent.x >= extent.z {
@@ -529,36 +548,37 @@ fn binned_split(shapes: &[b3xShapeRow], items: &mut [u32], centers: &mut [Vec3],
         2
     };
     let width = extent[axis];
-    if !(width > 0.0) {
-        // All centers coincide: split the range in half.
-        return n / 2;
-    }
-    let scale = BINS as f32 / width;
-    let bin_of = |c: Vec3| (((c[axis] - clo[axis]) * scale) as usize).min(BINS - 1);
+    let scale = if width > 0.0 { BINS as f32 / width } else { 0.0 };
+    let base = clo[axis];
     let mut counts = [0u32; BINS];
-    let mut blo = [Vec3::splat(f32::INFINITY); BINS];
-    let mut bhi = [Vec3::splat(f32::NEG_INFINITY); BINS];
-    for (i, &item) in items.iter().enumerate() {
-        let k = bin_of(centers[i]);
-        let a = &shapes[item as usize].fatAABB;
+    let mut blo = [Vec3A::INFINITY; BINS];
+    let mut bhi = [Vec3A::NEG_INFINITY; BINS];
+    let mut bclo = [Vec3A::INFINITY; BINS];
+    let mut bchi = [Vec3A::NEG_INFINITY; BINS];
+    for (b, bin) in boxes.iter().zip(bins.iter_mut()) {
+        let c = b[0] + b[1];
+        let k = (((c[axis] - base) * scale) as usize).min(BINS - 1);
+        *bin = k as u8;
         counts[k] += 1;
-        blo[k] = blo[k].min(from_v3(a.lowerBound));
-        bhi[k] = bhi[k].max(from_v3(a.upperBound));
+        blo[k] = blo[k].min(b[0]);
+        bhi[k] = bhi[k].max(b[1]);
+        bclo[k] = bclo[k].min(c);
+        bchi[k] = bchi[k].max(c);
     }
-    let area = |lo: Vec3, hi: Vec3| {
-        let d = (hi - lo).max(Vec3::ZERO);
+    let area = |lo: Vec3A, hi: Vec3A| {
+        let d = (hi - lo).max(Vec3A::ZERO);
         d.x * d.y + d.y * d.z + d.z * d.x
     };
     // Right-to-left sweep: cost of the right side of each plane.
     let mut right = [0.0f32; BINS];
-    let (mut lo, mut hi, mut count) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+    let (mut lo, mut hi, mut count) = (Vec3A::INFINITY, Vec3A::NEG_INFINITY, 0u32);
     for k in (1..BINS).rev() {
         lo = lo.min(blo[k]);
         hi = hi.max(bhi[k]);
         count += counts[k];
         right[k] = if count > 0 { area(lo, hi) * count as f32 } else { 0.0 };
     }
-    let (mut lo, mut hi, mut count) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+    let (mut lo, mut hi, mut count) = (Vec3A::INFINITY, Vec3A::NEG_INFINITY, 0u32);
     let (mut best, mut best_cost) = (0usize, f32::INFINITY);
     for k in 0..BINS - 1 {
         lo = lo.min(blo[k]);
@@ -574,20 +594,38 @@ fn binned_split(shapes: &[b3xShapeRow], items: &mut [u32], centers: &mut [Vec3],
         }
     }
     if best == 0 {
-        return n / 2;
+        // One bin holds every center: halve, each side's bounds from its items.
+        let mid = n / 2;
+        let side = |r: &[[Vec3A; 2]]| {
+            let mut s = [Vec3A::INFINITY, Vec3A::NEG_INFINITY, Vec3A::INFINITY, Vec3A::NEG_INFINITY];
+            for b in r {
+                s = [s[0].min(b[0]), s[1].max(b[1]), s[2].min(b[0] + b[1]), s[3].max(b[0] + b[1])];
+            }
+            s
+        };
+        return Split { count: mid, sides: [side(&boxes[..mid]), side(&boxes[mid..])] };
+    }
+    let mut sides = [[Vec3A::INFINITY, Vec3A::NEG_INFINITY, Vec3A::INFINITY, Vec3A::NEG_INFINITY]; 2];
+    for k in 0..BINS {
+        let s = &mut sides[usize::from(k >= best)];
+        if counts[k] > 0 {
+            *s = [s[0].min(blo[k]), s[1].max(bhi[k]), s[2].min(bclo[k]), s[3].max(bchi[k])];
+        }
     }
     // Partition: items in bins below `best` first.
+    let best = best as u8;
     let (mut i, mut j) = (0, n);
     while i < j {
-        if bin_of(centers[i]) < best {
+        if bins[i] < best {
             i += 1;
         } else {
             j -= 1;
             items.swap(i, j);
-            centers.swap(i, j);
+            boxes.swap(i, j);
+            bins.swap(i, j);
         }
     }
-    i.clamp(1, n - 1)
+    Split { count: i, sides }
 }
 
 /// `b3ToVec3`: the float origin the world's tree traverses with.
