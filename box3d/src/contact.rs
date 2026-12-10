@@ -13,9 +13,18 @@ use crate::math::from_v3;
 use crate::{Vec3, World, sys};
 use core::marker::PhantomData;
 
-/// Reusable buffer for [`World::visit_body_contacts`].
+/// Reusable buffer for [`World::visit_body_contacts`]: only its capacity
+/// lasts between visits (each visit leaves it empty).
 #[derive(Default)]
 pub struct ContactScratch(Vec<sys::b3ContactData>);
+
+// SAFETY: the buffer holds Box3D's contact headers (raw manifold pointers)
+// only during a visit, which borrows it mutably; every visit empties it
+// before returning, so outside one it is an empty `Vec` (an allocation and
+// no pointer), and moving it to another thread moves no reference into a
+// world. (A callback that unwinds leaves headers behind; nothing reads them:
+// the next visit clears the buffer first.)
+unsafe impl Send for ContactScratch {}
 
 impl ContactScratch {
     pub fn new() -> Self {
@@ -142,6 +151,8 @@ impl World {
         for c in buf.iter() {
             f(ContactData(*c, PhantomData));
         }
+        // No header outlives the visit (the `Send` invariant).
+        buf.clear();
     }
 
     /// The contact a begin-touch event names, as it stands after the step:
