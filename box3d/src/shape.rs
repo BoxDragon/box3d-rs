@@ -239,7 +239,7 @@ pub enum ShapeType {
 }
 
 impl ShapeType {
-    fn from_raw(t: sys::b3ShapeType) -> Self {
+    pub(crate) fn from_raw(t: sys::b3ShapeType) -> Self {
         match t {
             sys::b3ShapeType_b3_sphereShape => ShapeType::Sphere,
             sys::b3ShapeType_b3_capsuleShape => ShapeType::Capsule,

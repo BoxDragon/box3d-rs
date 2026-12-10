@@ -94,6 +94,7 @@ mod mesh;
 mod mover;
 mod query;
 mod shape;
+pub mod snapshot;
 mod world;
 
 pub use body::{BodyDef, BodyType, MassData, MotionLocks, TIME_TO_SLEEP};

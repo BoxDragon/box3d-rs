@@ -57,6 +57,12 @@ pub struct RayHit {
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeProxy<'a>(sys::b3ShapeProxy, PhantomData<&'a [Vec3]>);
 
+impl ShapeProxy<'_> {
+    pub(crate) fn raw(&self) -> &sys::b3ShapeProxy {
+        &self.0
+    }
+}
+
 // glam::Vec3 is #[repr(C)] { x, y, z: f32 }, identical to b3Vec3.
 const _: () = {
     assert!(core::mem::size_of::<Vec3>() == core::mem::size_of::<sys::b3Vec3>());
