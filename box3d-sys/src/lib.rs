@@ -43,6 +43,7 @@ mod ffi {
 pub use ffi::*;
 
 pub mod consts;
+pub mod ext;
 
 #[cfg(feature = "glam")]
 mod glam_interop;

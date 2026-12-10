@@ -10,6 +10,8 @@ build = "build.rs"
 include = [
     "build.rs",
     "wrapper.h",
+    "ext/*.c",
+    "ext/*.h",
     "src/**/*.rs",
     "box3d/LICENSE",
     "box3d/include/**/*.h",

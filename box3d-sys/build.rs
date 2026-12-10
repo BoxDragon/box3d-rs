@@ -37,9 +37,12 @@ fn main() {
         .filter(|p| p.extension().is_some_and(|x| x == "c"))
         .collect();
     sources.sort();
+    // box3d-rs extensions (not upstream Box3D), built with the internal headers.
+    let ext_dir = manifest_dir.join("ext");
+    sources.push(ext_dir.join("snapshot.c"));
 
     let mut build = cc::Build::new();
-    build.files(&sources).include(&include_dir).include(&src_dir).warnings(false).extra_warnings(false);
+    build.files(&sources).include(&include_dir).include(&src_dir).include(&ext_dir).warnings(false).extra_warnings(false);
 
     let compiler = build.get_compiler();
     if compiler.is_like_msvc() {
@@ -84,6 +87,7 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed={}", include_dir.display());
     println!("cargo:rerun-if-changed={}", src_dir.display());
+    println!("cargo:rerun-if-changed={}", ext_dir.display());
 
     #[cfg(feature = "bindgen")]
     generate_bindings(&manifest_dir, &include_dir, double);
